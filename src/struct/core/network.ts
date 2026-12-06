@@ -23,6 +23,58 @@ export enum AddressType {
     CUSTOM = "CUSTOM"
 }
 
+export type AddressLookupFailureReason = "network_error" | "http_error" | "unexpected_content_type" | "invalid_json" | "missing_display_name";
+
+export interface AddressLookupDiagnostics {
+    reason: AddressLookupFailureReason;
+    status: number | null;
+    contentType: string | null;
+    bodyExcerpt: string;
+}
+
+export class AddressLookupError extends Error {
+    readonly reason: AddressLookupFailureReason;
+    readonly status: number | null;
+    readonly contentType: string | null;
+    readonly bodyExcerpt: string;
+
+    constructor(message: string, diagnostics: AddressLookupDiagnostics) {
+        super(message);
+        this.name = "AddressLookupError";
+        this.reason = diagnostics.reason;
+        this.status = diagnostics.status;
+        this.contentType = diagnostics.contentType;
+        this.bodyExcerpt = diagnostics.bodyExcerpt;
+    }
+}
+
+const MAX_ADDRESS_LOOKUP_BODY_EXCERPT_LENGTH = 500;
+
+function getAddressLookupBodyExcerpt(body: string): string {
+    if (body.length <= MAX_ADDRESS_LOOKUP_BODY_EXCERPT_LENGTH)
+        return body;
+
+    return `${body.slice(0, MAX_ADDRESS_LOOKUP_BODY_EXCERPT_LENGTH - 3)}...`;
+}
+
+function createAddressLookupError(message: string, diagnostics: Omit<AddressLookupDiagnostics, "bodyExcerpt"> & { body: string }): AddressLookupError {
+    const error = new AddressLookupError(message, {
+        reason: diagnostics.reason,
+        status: diagnostics.status,
+        contentType: diagnostics.contentType,
+        bodyExcerpt: getAddressLookupBodyExcerpt(diagnostics.body),
+    });
+
+    console.error("Nominatim reverse geocoding failed", {
+        reason: error.reason,
+        status: error.status,
+        contentType: error.contentType,
+        bodyExcerpt: error.bodyExcerpt,
+    });
+
+    return error;
+}
+
 export default class Network {
     private static readonly API_KEY_UPDATE_INTERVAL: number = 10; // 10 minutes
 
@@ -433,12 +485,72 @@ export default class Network {
         // Nominatim requires a identifying User-Agent: https://operations.osmfoundation.org/policies/nominatim/
         const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lon}&zoom=${zoomLevel}`;
 
-        const response = await fetch(url, {
-            headers: {
-                "User-Agent": "plotsystemapi/1.0.2 (BuildTheEarth; development@buildtheearth.net; https://github.com/BuildTheEarth/network-api)",
-            },
-        });
-        const json = await response.json();
+        let response: Response;
+        try {
+            response = await fetch(url, {
+                headers: {
+                    "User-Agent": "plotsystemapi/1.0.2 (BuildTheEarth; development@buildtheearth.net; https://github.com/BuildTheEarth/network-api)",
+                },
+            });
+        } catch (error) {
+            const body = error instanceof Error ? error.message : String(error);
+            throw createAddressLookupError("Request to Nominatim failed", {
+                reason: "network_error",
+                status: null,
+                contentType: null,
+                body,
+            });
+        }
+
+        const contentType = response.headers.get("content-type");
+        let body: string;
+        try {
+            body = await response.text();
+        } catch (error) {
+            const errorBody = error instanceof Error ? error.message : String(error);
+            throw createAddressLookupError("Could not read the Nominatim response", {
+                reason: "network_error",
+                status: response.status,
+                contentType,
+                body: errorBody,
+            });
+        }
+
+        if (!response.ok)
+            throw createAddressLookupError(`Nominatim returned HTTP ${response.status}`, {
+                reason: "http_error",
+                status: response.status,
+                contentType,
+                body,
+            });
+
+        if (contentType == null || !/^application\/(?:[a-z0-9!#$&^_.+-]+\+)?json(?:\s*;|$)/i.test(contentType.trim()))
+            throw createAddressLookupError("Nominatim returned a non-JSON response", {
+                reason: "unexpected_content_type",
+                status: response.status,
+                contentType,
+                body,
+            });
+
+        let json: any;
+        try {
+            json = JSON.parse(body);
+        } catch {
+            throw createAddressLookupError("Nominatim returned invalid JSON", {
+                reason: "invalid_json",
+                status: response.status,
+                contentType,
+                body,
+            });
+        }
+
+        if (typeof json?.display_name !== "string" || json.display_name.length === 0)
+            throw createAddressLookupError("Nominatim response did not contain a display name", {
+                reason: "missing_display_name",
+                status: response.status,
+                contentType,
+                body,
+            });
 
         // Return the address
         return json.display_name;

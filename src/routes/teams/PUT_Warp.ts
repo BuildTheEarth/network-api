@@ -1,9 +1,11 @@
 import { Router } from "express";
 import Network, { AddressType, BuildTeamIdentifier } from "../../struct/core/network.js";
+import { handleWarpError } from "./warp_error.js";
 
 export async function initRoutes(app: Router, joi: any, network: Network) {
 
-    app.put('/api/teams/:apikey/warps', async function (req, res) {
+    app.put('/api/teams/:apikey/warps', function (req, res, next) {
+        (async () => {
 
         // Validate that the API key is a valid GUID
         if(!await network.validateAPIKey(req, res))
@@ -119,21 +121,18 @@ export async function initRoutes(app: Router, joi: any, network: Network) {
 
 
         // Update the warp
-        const promise = buildTeam.updateWarp(id, warpGroupID, name, countryCode, countryCodeType, address, addressType, material, worldName, lat, lon, y, yaw, pitch, isHighlight);
+        const success = await buildTeam.updateWarp(id, warpGroupID, name, countryCode, countryCodeType, address, addressType, material, worldName, lat, lon, y, yaw, pitch, isHighlight);
 
+        // If the warp was not updated, return an error
+        if(!success){
+            res.status(400).send({success: false, error: 'An error occurred while updating the warp'});
+            return;
+        }
 
-        // Wait for the promise to resolve
-        promise.then((success) => {
-            // If the warp was not created, return an error
-            if(!success){
-                res.status(400).send({success: false, error: 'An error occurred while updating the warp'});
-                return;
-            }
-
-            // Return the success message to the client
-            res.setHeader('Content-Type', 'application/json');
-            res.send({success: true})
-        })       
+        // Return the success message to the client
+        res.setHeader('Content-Type', 'application/json');
+        res.send({success: true});
+        })().catch((error) => handleWarpError(error, res, next));
     })
 
     function convertStringToAddressType(input: string): AddressType {
